@@ -99,7 +99,8 @@ Interactive Brokers' US-equities schedules, as a caller would set them:
 of a $20 stock costs 1% of $20 = $0.20, not the $1.00 floor. A floor-then-return
 implementation overcharges exactly the small trades a one-share config is made of.
 
-All six fill paths (MOC, MKT, LMT, STP, STP LMT, TRAIL) call the one method. A
+All six fill paths (MOC, MKT, LMT, STP, STP LMT, TRAIL) build their fill with `ExecutionEngine._fill_at`, which
+calls the one method. A
 model that only some order types applied would be worse than none — the
 difference would read as an edge belonging to the order shape.
 
