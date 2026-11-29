@@ -116,7 +116,7 @@ Set `ocaGroup` on orders to link them. When one fills, siblings are cancelled. W
 3. Sort active orders by trigger distance to bar.open (OCA priority, above)
 4. For each active order (skip if OCO-cancelled, skip if GAT not yet active):
    a. Execute via ExecutionEngine
-   b. If filled: update Trade, cancel OCO siblings, submit bracket children. Of two OCA children that both fill on the
+   b. If filled (`_settle_fill`): update Trade, cancel OCO siblings, submit bracket children. Of two OCA children that both fill on the
       parent's fill bar, the one whose trigger is closest to the parent's fill price wins; a tie goes to the one added first
    c. If not filled: keep (state mutated in-place)
 

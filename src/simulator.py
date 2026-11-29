@@ -63,6 +63,15 @@ def gtd_expired(good_till_date: str, bar_time: datetime) -> bool:
         return False
 
 
+def _new_trade(order: Order, status: TradeStatus, remaining: float, time: datetime, message: str) -> Trade:
+    """A trade for `order` in `status`, its log opened with one entry of that status."""
+    return Trade(
+        order=order,
+        orderStatus=OrderStatus(orderId=order.orderId, status=status, remaining=remaining),
+        log=[TradeLogEntry(time=time, status=status, message=message)],
+    )
+
+
 @dataclass
 class SimulatorConfig:
     """Configuration for Simulator behavior."""
@@ -159,28 +168,16 @@ class Simulator:
         # MOC orders start as PreSubmitted: they can only fill at the next close bar,
         # so they must not be treated as a same-day DAY order until first processed.
         initial_status = TradeStatus.PreSubmitted if order.orderType == 'MOC' else TradeStatus.Submitted
-        trade = Trade(
-            order=order,
-            orderStatus=OrderStatus(
-                orderId=order.orderId,
-                status=initial_status,
-                remaining=order.totalQuantity,
-            ),
-            log=[TradeLogEntry(
-                time=self._time_provider.now(),
-                status=initial_status,
-                message='Order submitted',
-            )],
-        )
-
-        if order.ocaGroup:
-            if order.ocaGroup not in self._oca_groups:
-                self._oca_groups[order.ocaGroup] = set()
-            self._oca_groups[order.ocaGroup].add(order.orderId)
-
-        self._active_trades[order.orderId] = trade
+        trade = _new_trade(order, initial_status, order.totalQuantity, self._time_provider.now(), 'Order submitted')
+        self._activate(trade)
         self._events.emit(SimulatorEvent.status, trade)
         return trade
+
+    def _activate(self, trade: Trade) -> None:
+        """Track `trade` as working, and as a member of its OCA group if it has one."""
+        self._active_trades[trade.order.orderId] = trade
+        if trade.order.ocaGroup:
+            self._oca_groups.setdefault(trade.order.ocaGroup, set()).add(trade.order.orderId)
 
     def _moc_activation(self, order: Order, becomes_live: datetime) -> datetime:
         """When this MOC becomes live.
@@ -250,20 +247,9 @@ class Simulator:
         cancel the sibling exit that is still legitimately working.
         """
         activates = self._moc_activation(order, becomes_live)
-        trade = Trade(
-            order=order,
-            orderStatus=OrderStatus(
-                orderId=order.orderId,
-                status=TradeStatus.Cancelled,
-                remaining=order.totalQuantity,
-            ),
-            log=[TradeLogEntry(
-                time=becomes_live,
-                status=TradeStatus.Cancelled,
-                message=f'MOC rejected: goes live {activates:%H:%M}, '
-                        f'after the {self._moc_cutoff(activates.date()):%H:%M} cutoff',
-            )],
-        )
+        trade = _new_trade(order, TradeStatus.Cancelled, order.totalQuantity, becomes_live,
+                           f'MOC rejected: goes live {activates:%H:%M}, '
+                           f'after the {self._moc_cutoff(activates.date()):%H:%M} cutoff')
         self._events.emit(SimulatorEvent.status, trade)
         return trade
 
@@ -397,13 +383,12 @@ class Simulator:
         1. Expire GTD orders past goodTillDate
         2. Expire DAY orders if date changed (before matching — DAY orders
            must not survive into the next trading day)
-        3. Sort orders by distance to bar.open (for OCO priority)
-        4. For each active trade (skipping OCO-cancelled, skipping GAT not yet active):
+        3. Sort orders by trigger distance from bar.open (for OCA priority)
+        4. For each active trade (skipping OCA-cancelled, skipping GAT not yet active):
            a. Execute order via ExecutionEngine
-           b. If filled: update trade status, cancel OCO siblings, invoke on_fill,
-              submit unfilled bracket children as new trades
+           b. If filled: settle the fill (see `_settle_fill`)
            c. If not filled: keep (state already mutated in-place by engine)
-        5. Return all fills
+        5. Activate the bracket children born on this bar, then return all fills
 
         Args:
             bar: Bar data to process
@@ -414,179 +399,108 @@ class Simulator:
         current_date = bar.date.date() if isinstance(bar.date, datetime) else bar.date
         date_changed = self._last_bar_date is not None and current_date != self._last_bar_date
 
-        # 0. Activate PreSubmitted orders: transition to Submitted on first bar they see.
-        #    This gives MOC orders a submission date of the bar day they first encounter,
-        #    so DAY expiry is measured from that day rather than the evening they were queued.
-        for trade in list(self._active_trades.values()):
-            if trade.orderStatus.status == TradeStatus.PreSubmitted:
-                trade.orderStatus.status = TradeStatus.Submitted
-                trade.log.append(TradeLogEntry(
-                    time=bar.date,
-                    status=TradeStatus.Submitted,
-                    message='Order submitted',
-                ))
-                self._events.emit(SimulatorEvent.status, trade)
-
-        # 1. Expire GTD orders past goodTillDate
+        self._activate_presubmitted(bar.date)
         self._expire_gtd_orders(bar.date)
-
-        # 2. Expire DAY orders before matching on date change
-        #    Only expire orders submitted on a prior day — orders submitted
-        #    today (during execute() before exec bars run) must not be cancelled.
+        # Only orders submitted on a prior day expire: orders submitted today (during
+        # execute() before exec bars run) must not be cancelled.
         if date_changed:
             self._expire_day_orders(current_date)
-
-        # Update last bar date
         self._last_bar_date = current_date
 
-        # 3. OCA priority: the order whose trigger is closest to the open acts first
+        # OCA priority: the order whose trigger is closest to the open acts first
         trades_to_process = sorted(
             self._active_trades.items(),
             key=lambda x: self._trigger_distance(x[1].order, bar.open)
         )
 
-        # 4. Process each active trade
         all_fills: list[Fill] = []
-        trades_to_add: list[Trade] = []
-
+        born: list[Trade] = []
         for order_id, trade in trades_to_process:
-            # Skip if already cancelled by OCO sibling
-            if order_id not in self._active_trades:
+            if order_id not in self._active_trades:  # cancelled by an OCA sibling earlier on this bar
                 continue
-
-            # Skip if goodAfterTime not yet reached
             if not order_active_at(trade.order, bar.date, self._config.bar_duration):
                 continue
-
             fills = self._engine.execute(trade.order, bar)
-
             if fills:
-                # Separate parent fills from child fills
-                parent_fills = [f for f in fills if f.execution.orderId == order_id]
-                child_fills = [f for f in fills if f.execution.orderId != order_id]
+                settled, children = self._settle_fill(order_id, trade, fills, bar.date)
+                all_fills.extend(settled)
+                born.extend(children)
 
-                self._active_trades.pop(order_id, None)
-                self._update_trade_filled(trade, parent_fills, bar.date)
-                all_fills.extend(parent_fills)
-                for fill in parent_fills:
-                    self._events.emit(SimulatorEvent.fill, trade, fill)
-                self._cancel_oca_siblings(trade)
-
-                # Create trades for children (filled or unfilled)
-                # Apply OCA: if one child filled, cancel siblings in same group
-                child_fills_by_id = {}
-                for f in child_fills:
-                    child_fills_by_id.setdefault(f.execution.orderId, []).append(f)
-
-                # Pre-compute which OCA groups have a child fill. Children trade on the rest of the
-                # bar from the parent's fill price, so the filled child whose trigger is closest to it
-                # wins; on a tie, the one added first.
-                parent_price = parent_fills[0].execution.price
-                oca_winner: dict[str, int] = {}  # ocaGroup -> winning orderId
-                for child in sorted(trade.order.children, key=lambda c: self._trigger_distance(c, parent_price)):
-                    if child.ocaGroup and child.orderId in child_fills_by_id:
-                        if child.ocaGroup not in oca_winner:
-                            oca_winner[child.ocaGroup] = child.orderId
-
-                for child in trade.order.children:
-                    if child.permId == 0:
-                        child.permId = child.orderId
-
-                    # Cancel if OCA sibling is the winner (not this child)
-                    if child.ocaGroup and child.ocaGroup in oca_winner and oca_winner[child.ocaGroup] != child.orderId:
-                        child_trade = Trade(
-                            order=child,
-                            orderStatus=OrderStatus(
-                                orderId=child.orderId,
-                                status=TradeStatus.Cancelled,
-                                remaining=0.0,
-                            ),
-                            log=[TradeLogEntry(
-                                time=bar.date,
-                                status=TradeStatus.Cancelled,
-                                message=f'OCO: sibling filled on same bar',
-                            )],
-                        )
-                        self._events.emit(SimulatorEvent.cancel, child_trade)
-                        self._events.emit(SimulatorEvent.status, child_trade)
-                        continue
-
-                    cf = child_fills_by_id.get(child.orderId)
-                    if cf:
-                        child_trade = Trade(
-                            order=child,
-                            orderStatus=OrderStatus(
-                                orderId=child.orderId,
-                                status=TradeStatus.Filled,
-                                remaining=0.0,
-                            ),
-                            log=[TradeLogEntry(
-                                time=bar.date,
-                                status=TradeStatus.Submitted,
-                                message=f'Child of order {order_id}',
-                            )],
-                        )
-                        self._update_trade_filled(child_trade, cf, bar.date)
-                        all_fills.extend(cf)
-                        for fill in cf:
-                            self._events.emit(SimulatorEvent.fill, child_trade, fill)
-                    else:
-                        # Unfilled child — but if OCA sibling already filled, cancel
-                        if child.ocaGroup and child.ocaGroup in oca_winner:
-                            child_trade = Trade(
-                                order=child,
-                                orderStatus=OrderStatus(
-                                    orderId=child.orderId,
-                                    status=TradeStatus.Cancelled,
-                                    remaining=0.0,
-                                ),
-                                log=[TradeLogEntry(
-                                    time=bar.date,
-                                    status=TradeStatus.Cancelled,
-                                    message=f'OCO: sibling filled on same bar',
-                                )],
-                            )
-                            self._events.emit(SimulatorEvent.cancel, child_trade)
-                            self._events.emit(SimulatorEvent.status, child_trade)
-                        elif self._moc_is_too_late(child, bar.date):
-                            # A bracket child goes live on the bar its parent
-                            # fills on. An MOC born after the cutoff missed the
-                            # auction it exists for, so it is refused here rather
-                            # than added — otherwise it lingers unfillable until
-                            # DAY expiry and the position it was meant to close
-                            # is left with no working exit and no trace of why.
-                            child_trade = self._reject_late_moc(child, bar.date)
-                            self._events.emit(SimulatorEvent.cancel, child_trade)
-                        else:
-                            child_trade = Trade(
-                                order=child,
-                                orderStatus=OrderStatus(
-                                    orderId=child.orderId,
-                                    status=TradeStatus.Submitted,
-                                    remaining=child.totalQuantity,
-                                ),
-                                log=[TradeLogEntry(
-                                    time=bar.date,
-                                    status=TradeStatus.Submitted,
-                                    message=f'Child of order {order_id}',
-                                )],
-                            )
-                            trades_to_add.append(child_trade)
-
-            # else: PENDING — keep trade (state already mutated in-place by engine)
-
-        # Apply additions
-        for child_trade in trades_to_add:
-            self._active_trades[child_trade.order.orderId] = child_trade
-            if child_trade.order.ocaGroup:
-                if child_trade.order.ocaGroup not in self._oca_groups:
-                    self._oca_groups[child_trade.order.ocaGroup] = set()
-                self._oca_groups[child_trade.order.ocaGroup].add(child_trade.order.orderId)
-
-        # Invoke on_bar callbacks
+        for child_trade in born:
+            self._activate(child_trade)
         self._events.emit(SimulatorEvent.bar, bar, all_fills)
-
         return all_fills
+
+    def _activate_presubmitted(self, time: datetime) -> None:
+        """PreSubmitted orders become Submitted on the first bar they see.
+
+        This gives MOC orders a submission date of the bar day they first encounter,
+        so DAY expiry is measured from that day rather than the evening they were queued.
+        """
+        for trade in list(self._active_trades.values()):
+            if trade.orderStatus.status == TradeStatus.PreSubmitted:
+                trade.orderStatus.status = TradeStatus.Submitted
+                trade.log.append(TradeLogEntry(time=time, status=TradeStatus.Submitted, message='Order submitted'))
+                self._events.emit(SimulatorEvent.status, trade)
+
+    def _settle_fill(self, order_id: int, trade: Trade, fills: list[Fill], time: datetime) -> tuple[list[Fill], list[Trade]]:
+        """Close a trade the engine filled and decide its bracket children.
+
+        The parent is filled and its OCA siblings cancelled. Each child then either filled on this same bar,
+        lost its OCA group to a sibling that did, is a MOC born past the cutoff, or goes live: the live ones are
+        returned for the caller to activate once the bar is done. Returns the fills in event order (the parent's,
+        then each filled child's) and the children to activate.
+        """
+        parent_fills = [f for f in fills if f.execution.orderId == order_id]
+        child_fills: dict[int, list[Fill]] = {}
+        for f in fills:
+            if f.execution.orderId != order_id:
+                child_fills.setdefault(f.execution.orderId, []).append(f)
+
+        self._active_trades.pop(order_id, None)
+        self._update_trade_filled(trade, parent_fills, time)
+        for fill in parent_fills:
+            self._events.emit(SimulatorEvent.fill, trade, fill)
+        self._cancel_oca_siblings(trade)
+
+        winners = self._same_bar_oca_winners(trade.order.children, child_fills, parent_fills[0].execution.price)
+        settled = list(parent_fills)
+        born: list[Trade] = []
+        for child in trade.order.children:
+            if child.permId == 0:
+                child.permId = child.orderId
+            if child.ocaGroup and child.ocaGroup in winners and winners[child.ocaGroup] != child.orderId:
+                child_trade = _new_trade(child, TradeStatus.Cancelled, 0.0, time, 'OCO: sibling filled on same bar')
+                self._events.emit(SimulatorEvent.cancel, child_trade)
+                self._events.emit(SimulatorEvent.status, child_trade)
+            elif child.orderId in child_fills:
+                child_trade = _new_trade(child, TradeStatus.Submitted, child.totalQuantity, time, f'Child of order {order_id}')
+                self._update_trade_filled(child_trade, child_fills[child.orderId], time)
+                settled.extend(child_fills[child.orderId])
+                for fill in child_fills[child.orderId]:
+                    self._events.emit(SimulatorEvent.fill, child_trade, fill)
+            elif self._moc_is_too_late(child, time):
+                # A bracket child goes live on the bar its parent fills on. An MOC born after the cutoff
+                # missed the auction it exists for, so it is refused here rather than added — otherwise it
+                # lingers unfillable until DAY expiry and the position it was meant to close is left with no
+                # working exit and no trace of why.
+                self._events.emit(SimulatorEvent.cancel, self._reject_late_moc(child, time))
+            else:
+                born.append(_new_trade(child, TradeStatus.Submitted, child.totalQuantity, time, f'Child of order {order_id}'))
+        return settled, born
+
+    def _same_bar_oca_winners(self, children: list[Order], child_fills: dict[int, list[Fill]],
+                              parent_price: float) -> dict[str, int]:
+        """The child that wins each OCA group in which a child filled on its parent's bar, by group.
+
+        Children trade on the rest of the bar from the parent's fill price, so the filled child whose trigger is
+        closest to it wins; on a tie, the one added first.
+        """
+        winners: dict[str, int] = {}
+        for child in sorted(children, key=lambda c: self._trigger_distance(c, parent_price)):
+            if child.ocaGroup and child.orderId in child_fills and child.ocaGroup not in winners:
+                winners[child.ocaGroup] = child.orderId
+        return winners
 
     def _update_trade_filled(self, trade: Trade, fills: list[Fill], time: datetime) -> None:
         """Update trade status to Filled with fill details."""

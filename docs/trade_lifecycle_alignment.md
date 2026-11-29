@@ -143,15 +143,16 @@ def _fill_stop_limit(self, order: StopLimitOrder, bar: BarData, parent_id: int =
 fills = self._engine.execute(trade.order, bar)
 
 if fills:
-    # Update trade status, invoke callbacks, cancel OCA siblings
-    # Submit unfilled bracket children as new trades
-    filled_order_ids = {f.execution.orderId for f in fills}
-    for child in trade.order.children:
-        if child.orderId not in filled_order_ids:
-            child_trade = Trade(order=child, ...)
-            # Added to _active_trades
+    # Fill the parent, cancel its OCA siblings, and decide each bracket child: filled on this
+    # bar, cancelled (an OCA sibling won the bar), rejected (an MOC past the cutoff), or born live
+    settled, children = self._settle_fill(order_id, trade, fills, bar.date)
+    all_fills.extend(settled)
+    born.extend(children)
 
 # else: PENDING — keep trade (state already mutated in-place by engine)
+...
+for child_trade in born:
+    self._activate(child_trade)  # into _active_trades and its OCA group, once the bar is done
 ```
 
 ### Simulator callbacks
