@@ -46,7 +46,7 @@ Worth stating up front, because it is more than expected and it shapes the desig
 never reaches `_try_fill_order`.
 
 ### 3.2 Simulator books any fill as complete
-`simulator.py::process_bar` does `self._active_trades.pop(order_id, None)` on any
+`simulator.py::Simulator._settle_fill` does `self._active_trades.pop(order_id, None)` on any
 non-empty fill list, then `_update_trade_filled`, which hardcodes
 `status=TradeStatus.Filled` and `remaining=0.0`. A partial would be recorded as a
 complete fill *and* dropped from the order book — the remainder silently ceases to
