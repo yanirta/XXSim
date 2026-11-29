@@ -173,6 +173,13 @@ class ExecutionEngine:
 
         return fills
 
+    def _fill_at(self, order: Order, bar: BarData, price: float, parent_id: int) -> list[Fill]:
+        """The whole of `order` filled at `price` on `bar`, with its commission."""
+        execution = Execution(orderId=order.orderId, time=bar.date, shares=order.totalQuantity, price=price,
+                              side=order.action)
+        return [Fill(order=order, execution=execution, commissionReport=self._commission_for(order.totalQuantity, price),
+                     time=bar.date, parentId=parent_id)]
+
     def _try_fill_order(self, order: Order, bar: BarData, parent_id: int = 0) -> Optional[list[Fill]]:
         """Fill single order based on type.
 
@@ -231,47 +238,14 @@ class ExecutionEngine:
             return None
         fill_price = bar.close
 
-        execution = Execution(
-            orderId=order.orderId,
-            time=bar.date,
-            shares=order.totalQuantity,
-            price=fill_price,
-            side=order.action,
-        )
-
-        commission = self._commission_for(order.totalQuantity, fill_price)
-
-        return [Fill(
-            order=order,
-            execution=execution,
-            commissionReport=commission,
-            time=bar.date,
-            parentId=parent_id,
-        )]
+        return self._fill_at(order, bar, fill_price, parent_id)
 
     def _fill_market(self, order: Order, bar: BarData, parent_id: int = 0) -> Optional[list[Fill]]:
         """Fill market order at open price."""
         fill_price = bar.open
         fill_price = self._apply_fill_drift(fill_price, bar)
 
-        execution = Execution(
-            orderId=order.orderId,
-            time=bar.date,
-            shares=order.totalQuantity,
-            price=fill_price,
-            side=order.action,
-        )
-
-        commission = self._commission_for(order.totalQuantity, fill_price)
-
-        fill = Fill(
-                order=order,
-                execution=execution,
-                commissionReport=commission,
-                time=bar.date,
-                parentId=parent_id)
-
-        return [fill]
+        return self._fill_at(order, bar, fill_price, parent_id)
 
     def _evaluate_limit_price(self, action: str, limit_price: float, bar: BarData) -> Optional[float]:
         """Evaluate if a limit price would fill against a bar.
@@ -296,25 +270,7 @@ class ExecutionEngine:
         if fill_price is None:
             return None
 
-        execution = Execution(
-            orderId=order.orderId,
-            time=bar.date,
-            shares=order.totalQuantity,
-            price=fill_price,
-            side=order.action,
-        )
-
-        commission = self._commission_for(order.totalQuantity, fill_price)
-
-        fill = Fill(
-            order=order,
-            execution=execution,
-            commissionReport=commission,
-            time=bar.date,
-            parentId=parent_id,
-        )
-
-        return [fill]
+        return self._fill_at(order, bar, fill_price, parent_id)
 
     def _fill_stop(self, order: StopOrder, bar: BarData, parent_id: int = 0) -> Optional[list[Fill]]:
         """Fill stop order if triggered - fills at trigger point."""
@@ -337,25 +293,7 @@ class ExecutionEngine:
         order.triggered = True
         order.triggerPrice = fill_price
 
-        execution = Execution(
-            orderId=order.orderId,
-            time=bar.date,
-            shares=order.totalQuantity,
-            price=fill_price,
-            side=order.action,
-        )
-
-        commission = self._commission_for(order.totalQuantity, fill_price)
-
-        fill = Fill(
-            order=order,
-            execution=execution,
-            commissionReport=commission,
-            time=bar.date,
-            parentId=parent_id,
-        )
-
-        return [fill]
+        return self._fill_at(order, bar, fill_price, parent_id)
 
     def _fill_stop_limit(self, order: StopLimitOrder, bar: BarData, parent_id: int = 0) -> Optional[list[Fill]]:
         """Fill stop-limit order: stop triggers internally, then evaluates as limit.
@@ -392,25 +330,7 @@ class ExecutionEngine:
         if fill_price is None:
             return []  # Triggered but limit not filled; order stays pending
 
-        execution = Execution(
-            orderId=order.orderId,
-            time=bar.date,
-            shares=order.totalQuantity,
-            price=fill_price,
-            side=order.action,
-        )
-
-        commission = self._commission_for(order.totalQuantity, fill_price)
-
-        fill = Fill(
-            order=order,
-            execution=execution,
-            commissionReport=commission,
-            time=bar.date,
-            parentId=parent_id,
-        )
-
-        return [fill]
+        return self._fill_at(order, bar, fill_price, parent_id)
 
     def _fill_trail(self, order: TrailingStopMarket, bar: BarData, parent_id: int = 0) -> Optional[list[Fill]]:
         """
@@ -467,24 +387,6 @@ class ExecutionEngine:
             next_frag = fragments[trigger_index + 1] if trigger_index + 1 < len(fragments) else bar.close
             fill_price = self._apply_fill_drift(fill_price, bar, next_frag)
 
-            execution = Execution(
-                orderId=order.orderId,
-                time=bar.date,
-                shares=order.totalQuantity,
-                price=fill_price,
-                side=order.action,
-            )
-
-            commission = self._commission_for(order.totalQuantity, fill_price)
-
-            fill = Fill(
-                order=order,
-                execution=execution,
-                commissionReport=commission,
-                time=bar.date,
-                parentId=parent_id,
-            )
-
-            return [fill]
+            return self._fill_at(order, bar, fill_price, parent_id)
 
         return None
