@@ -97,4 +97,6 @@ class TestEveryFillPathCharges:
         source = (Path(__file__).resolve().parent.parent / "src" / "execEngine.py").read_text()
         # The only CommissionReport( construction left is the one inside _commission_for.
         assert source.count("CommissionReport(") == 1, "a fill path built its own report again"
-        assert source.count("commission = self._commission_for(") == 6
+        # Each of the six paths builds its fill with _fill_at, the one caller of _commission_for.
+        assert source.count("self._fill_at(") == 6
+        assert source.count("self._commission_for(") == 1
