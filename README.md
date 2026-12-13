@@ -28,7 +28,7 @@ Fields that modify order behavior without changing the order type:
 
 | Field | Description |
 |---|---|
-| `tif` | Time-in-force: `GTC` (default), `DAY` (expires on date change), `GTD` (expires after `goodTillDate`) |
+| `tif` | Time-in-force: `GTC` (default), `DAY` (expires with its session's last bar), `GTD` (expires after `goodTillDate`; at the close when that is its last session) |
 | `goodTillDate` | Expiry datetime for `GTD` orders — format `'%Y%m%d %H:%M:%S <timezone>'` |
 | `goodAfterTime` | Order inactive until this datetime — format `'%Y%m%d %H:%M:%S <timezone>'`, timezone is mandatory |
 | `ocaGroup` | One-Cancels-All group name — when one order in the group fills, the rest are cancelled |

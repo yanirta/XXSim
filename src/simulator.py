@@ -63,6 +63,18 @@ def gtd_expired(good_till_date: str, bar_time: datetime) -> bool:
         return False
 
 
+def _gtd_ends_by(good_till_date: str, day: date, bar_end: datetime) -> bool:
+    """Whether a GTD order cannot fill after the session that ends with `bar_end`: good through `day` or an earlier
+    date, or good till a moment no later than `bar_end` (see `gtd_expired`)."""
+    parts = good_till_date.split()
+    if len(parts) > 1 and ':' in parts[1]:
+        return gtd_expired(good_till_date, bar_end)
+    try:
+        return datetime.strptime(parts[0], '%Y%m%d').date() <= day
+    except ValueError:
+        return False
+
+
 def _new_trade(order: Order, status: TradeStatus, remaining: float, time: datetime, message: str) -> Trade:
     """A trade for `order` in `status`, its log opened with one entry of that status."""
     return Trade(
@@ -388,7 +400,9 @@ class Simulator:
            a. Execute order via ExecutionEngine
            b. If filled: settle the fill (see `_settle_fill`)
            c. If not filled: keep (state already mutated in-place by engine)
-        5. Activate the bracket children born on this bar, then return all fills
+        5. Activate the bracket children born on this bar
+        6. On the bar that reaches the session close, expire the DAY orders of this session and the GTD orders good
+           no later than its close (see `_expire_at_session_end`), then return all fills
 
         Args:
             bar: Bar data to process
@@ -428,6 +442,7 @@ class Simulator:
 
         for child_trade in born:
             self._activate(child_trade)
+        self._expire_at_session_end(bar.date)
         self._events.emit(SimulatorEvent.bar, bar, all_fills)
         return all_fills
 
@@ -687,6 +702,37 @@ class Simulator:
 
         for order_id, trade in trades_to_expire:
             self._cancel_trade(order_id, trade, 'DAY order expired')
+
+    def _expire_at_session_end(self, bar_time: datetime) -> None:
+        """After the bar that reaches the session close, end what IB ends at the close.
+
+        A DAY order works one session, and a GTD order good through today (date only) or till a moment no later than
+        the close has no bar left to fill on. IB cancels both at the close. Waiting for the next date's first bar
+        (`_expire_day_orders`, `_expire_gtd_orders`) leaves them working through the evening, where a strategy scanning
+        after the close still sees them holding a `max_positions` slot.
+
+        The bar reaches the close when its start plus `bar_duration` is at or past `session_close` for its day; it has
+        been matched already, so an order can still fill on it. A DAY order whose goodAfterTime is a later day is not
+        this session's order and stays. Without a `bar_duration` the bar's end is unknown, and only the next-date rule
+        applies.
+        """
+        if not self._config.bar_duration:
+            return
+        day = bar_time.date()
+        bar_end = bar_time + self._config.bar_duration
+        if bar_end < datetime.combine(day, self._config.session_close(day), tzinfo=bar_time.tzinfo):
+            return
+        expired: list[tuple[int, Trade, str]] = []
+        for order_id, trade in self._active_trades.items():
+            order = trade.order
+            if order.tif == 'DAY' and trade.orderStatus.status == TradeStatus.Submitted:
+                if not order.goodAfterTime or parse_ib_time(order.goodAfterTime).date() <= day:
+                    expired.append((order_id, trade, 'DAY order expired'))
+            elif order.tif == 'GTD' and order.goodTillDate and _gtd_ends_by(order.goodTillDate, day, bar_end):
+                expired.append((order_id, trade, 'GTD order expired'))
+        for order_id, trade, reason in expired:
+            if order_id in self._active_trades:  # an expired parent's subtree may have taken it already
+                self._cancel_trade(order_id, trade, reason)
 
     def _expire_gtd_orders(self, bar_time: datetime) -> None:
         """Expire GTD orders whose goodTillDate has passed — see `gtd_expired`.

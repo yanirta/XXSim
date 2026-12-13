@@ -1,7 +1,7 @@
 """Tests for Simulator class."""
 import dataclasses
 import pytest
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 
 from xtrading_models import (
     BarData,
@@ -2253,3 +2253,103 @@ class TestOcaPriorityByTriggerDistance:
         simulator.submit_order(entry)
         fills = simulator.process_bar(self._bar(15, 100.0, 110.0, 85.0, 105.0))
         assert [f.execution.orderId for f in fills if f.execution.orderId != entry.orderId] == [target.orderId]
+
+
+class TestSessionCloseExpiry:
+    """DAY orders, and GTD orders whose deadline is the close, end with the session's last bar, as IB ends them.
+
+    Before 0.26.0 they ended on the first bar of the next date, so an entry that missed held its place through the
+    evening after its session. A strategy scanning after the close saw it still taking a `max_positions` slot, where
+    the live broker had already freed it: volatile_pullback_small's backtest entered nothing on 2026-12-07 while live
+    entered three names. Needs `bar_duration` to know which bar reaches the close; without it the old rule stays."""
+
+    MINUTE = timedelta(minutes=1)
+
+    @pytest.fixture
+    def sim(self, time_provider):
+        Simulator.static_init(time_provider, SimulatorConfig(bar_duration=self.MINUTE))
+        return Simulator()
+
+    @staticmethod
+    def _bar(moment: datetime, low: float = 99.0, is_close_bar: bool = False) -> BarData:
+        return BarData(date=moment, open=100.0, high=101.0, low=low, close=100.0, volume=1000, is_close_bar=is_close_bar)
+
+    @staticmethod
+    def _day_limit(price: float, good_after_time: str = '') -> LimitOrder:
+        return LimitOrder(action='BUY', totalQuantity=10, price=price, tif='DAY', goodAfterTime=good_after_time)
+
+    def test_an_unfilled_day_order_expires_on_the_session_s_last_bar(self, sim):
+        cancelled = []
+        sim.on_cancel(cancelled.append)
+        trade = sim.submit_order(self._day_limit(90.0))
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 58)))
+        assert sim.get_trade(trade.order.orderId) is trade
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert sim.get_trade(trade.order.orderId) is None
+        assert trade.orderStatus.status == 'Cancelled'
+        assert trade.log[-1].message == 'DAY order expired'
+        assert cancelled == [trade]
+
+    def test_a_day_order_can_still_fill_on_the_last_bar(self, sim):
+        trade = sim.submit_order(self._day_limit(95.0))
+        fills = sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59), low=94.0))
+        assert [f.execution.orderId for f in fills] == [trade.order.orderId]
+        assert trade.orderStatus.status == 'Filled'
+
+    def test_a_day_order_for_a_later_session_survives_today_s_close(self, sim):
+        """An entry placed in the evening for tomorrow's session (goodAfterTime tomorrow) is not today's order."""
+        trade = sim.submit_order(self._day_limit(90.0, good_after_time='20240116 09:30:00 US/Eastern'))
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert sim.get_trade(trade.order.orderId) is trade
+        sim.process_bar(self._bar(datetime(2024, 1, 16, 15, 59)))
+        assert sim.get_trade(trade.order.orderId) is None
+
+    def test_a_half_session_ends_at_its_own_close(self, time_provider):
+        Simulator.static_init(time_provider, SimulatorConfig(
+            bar_duration=self.MINUTE, session_close=lambda day: dtime(13, 0) if day == date(2024, 11, 29) else dtime(16, 0)))
+        sim = Simulator()
+        trade = sim.submit_order(self._day_limit(90.0))
+        sim.process_bar(self._bar(datetime(2024, 11, 29, 12, 59)))
+        assert trade.orderStatus.status == 'Cancelled'
+
+    def test_without_a_bar_duration_a_day_order_lasts_until_the_next_date(self, simulator):
+        trade = simulator.submit_order(self._day_limit(90.0))
+        simulator.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert simulator.get_trade(trade.order.orderId) is trade
+        simulator.process_bar(self._bar(datetime(2024, 1, 16, 9, 30)))
+        assert simulator.get_trade(trade.order.orderId) is None
+
+    def test_a_day_moc_fills_on_the_close_bar_and_is_not_expired_before_it(self, sim):
+        trade = sim.submit_order(MarketOnCloseOrder(action='SELL', totalQuantity=10))
+        fills = sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59), is_close_bar=True))
+        assert [f.execution.orderId for f in fills] == [trade.order.orderId]
+        assert trade.orderStatus.status == 'Filled'
+
+    def test_a_gtd_order_good_through_today_expires_at_the_close(self, sim):
+        trade = sim.submit_order(LimitOrder(action='BUY', totalQuantity=10, price=90.0, tif='GTD', goodTillDate='20240115'))
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 58)))
+        assert sim.get_trade(trade.order.orderId) is trade
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert trade.orderStatus.status == 'Cancelled'
+        assert trade.log[-1].message == 'GTD order expired'
+
+    def test_a_gtd_order_good_till_the_close_expires_on_the_last_bar(self, sim):
+        """HourlyMidpoint's `GTD 16:00`: no bar starts at 16:00, so it used to stay working into the next session."""
+        trade = sim.submit_order(LimitOrder(action='BUY', totalQuantity=10, price=90.0, tif='GTD',
+                                            goodTillDate='20240115 16:00:00 US/Eastern'))
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert trade.orderStatus.status == 'Cancelled'
+
+    def test_a_gtd_order_good_through_a_later_day_survives_today_s_close(self, sim):
+        trade = sim.submit_order(LimitOrder(action='BUY', totalQuantity=10, price=90.0, tif='GTD', goodTillDate='20240116'))
+        sim.process_bar(self._bar(datetime(2024, 1, 15, 15, 59)))
+        assert sim.get_trade(trade.order.orderId) is trade
+
+    def test_on_daily_bars_a_day_order_expires_with_its_session_s_bar(self, time_provider):
+        Simulator.static_init(time_provider, SimulatorConfig(bar_duration=timedelta(days=1)))
+        sim = Simulator()
+        trade = sim.submit_order(self._day_limit(90.0, good_after_time='20240116 09:30:00 US/Eastern'))
+        sim.process_bar(self._bar(datetime(2024, 1, 15)))
+        assert sim.get_trade(trade.order.orderId) is trade
+        sim.process_bar(self._bar(datetime(2024, 1, 16)))
+        assert trade.orderStatus.status == 'Cancelled'
