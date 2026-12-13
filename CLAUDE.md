@@ -59,8 +59,8 @@ re-arms it as if it had been freshly submitted at that instant:
 ### TIF Support
 
 - **GTC**: Never expires
-- **DAY**: Expires when the current bar's date is after the order's first `Submitted` log entry date. MOC orders start as `PreSubmitted` (see below), so their "submitted date" is stamped on the first `process_bar` call — allowing orders queued after close to survive until the next close bar. When combined with `goodAfterTime`, a DAY order is not expired until the `goodAfterTime` date has passed — it is dormant until that date, then active as a DAY order on that date, then expired if still unfilled the next day.
-- **GTD**: Expires after goodTillDate
+- **DAY**: Expires with its session, as IB ends it at the close: after the bar that reaches `session_close` (start + `bar_duration`) is matched, so it can still fill on that bar (0.26.0). The fallback, for a simulator with no `bar_duration` or a symbol with no bar reaching the close: expires when the current bar's date is after the order's first `Submitted` log entry date. MOC orders start as `PreSubmitted` (see below), so their "submitted date" is stamped on the first `process_bar` call — allowing orders queued after close to survive until the next close bar. When combined with `goodAfterTime`, a DAY order is not expired until the `goodAfterTime` date has passed — it is dormant until that date, then active as a DAY order on that date, then expired if still unfilled the next day.
+- **GTD**: Expires after goodTillDate; on the bar reaching the close when the order is good through that day or till a moment no later than the bar's end (0.26.0)
 - **GAT**: goodAfterTime — order not active until specified time. Bars carry
   their START time, so `order_active_at(order, bar_time, bar_duration)` treats an
   order as active once the bar *covers* the activation: `bar_time >= gat` **or**
@@ -120,6 +120,9 @@ Set `ocaGroup` on orders to link them. When one fills, siblings are cancelled. W
    b. If filled (`_settle_fill`): update Trade, cancel OCO siblings, submit bracket children. Of two OCA children that both fill on the
       parent's fill bar, the one whose trigger is closest to the parent's fill price wins; a tie goes to the one added first
    c. If not filled: keep (state mutated in-place)
+5. Activate bracket children born on the bar
+6. On the bar that reaches the session close, expire this session's DAY orders and the GTD orders that end by it
+   (`_expire_at_session_end`), after matching
 
 **MOC PreSubmitted lifecycle:** MOC orders are submitted with status `PreSubmitted`. On the first `process_bar` call they activate to `Submitted` (dated that bar). This means a MOC order submitted after the day's last bar sees its first bar the next morning and fills at that day's close — matching IB's real behavior.
 
